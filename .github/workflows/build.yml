@@ -16,4 +16,5 @@ jobs:
     with:
       tag: ${{ inputs.tag }}
       upstream_repo: ${{ inputs.upstream_repo }}
+      apply_patches: true
     secrets: inherit

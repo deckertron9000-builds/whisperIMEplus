@@ -1,0 +1,144 @@
+diff --git a/app/src/main/java/com/whisperonnx/WhisperRecognitionService.java b/app/src/main/java/com/whisperonnx/WhisperRecognitionService.java
+index 08aca2f..23174db 100644
+--- a/app/src/main/java/com/whisperonnx/WhisperRecognitionService.java
++++ b/app/src/main/java/com/whisperonnx/WhisperRecognitionService.java
+@@ -25,6 +25,7 @@ import androidx.core.content.ContextCompat;
+ import androidx.preference.PreferenceManager;
+ 
+ import com.github.houbb.opencc4j.util.ZhConverterUtil;
++import com.whisperonnx.asr.RecordBuffer;
+ import com.whisperonnx.asr.Recorder;
+ import com.whisperonnx.asr.Whisper;
+ import com.whisperonnx.asr.WhisperResult;
+@@ -39,25 +40,13 @@ public class WhisperRecognitionService extends RecognitionService {
+ 
+     private boolean speechStarted;
+     private SharedPreferences sp = null;
++    private volatile java.io.InputStream mAudioSourceStream = null;
+ 
+     @Override
+     protected void onStartListening(Intent recognizerIntent, Callback callback) {
+         speechStarted = false;
+         String targetLang = recognizerIntent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE);
+         ParcelFileDescriptor audioExtra = recognizerIntent.getParcelableExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE);
+-        if (audioExtra != null) {
+-            Log.w(TAG, "EXTRA_AUDIO_SOURCE not supported");
+-            try {
+-                callback.error(SpeechRecognizer.ERROR_CLIENT); // or define a custom error code
+-                new Handler(Looper.getMainLooper()).post(() ->
+-                        Toast.makeText(this, "EXTRA_AUDIO_SOURCE not supported", Toast.LENGTH_SHORT).show()
+-                );
+-            } catch (RemoteException e) {
+-                throw new RuntimeException(e);
+-            }
+-            return; // Stop further processing
+-        }
+-
+         sp = PreferenceManager.getDefaultSharedPreferences(this);
+         String langCode = sp.getString("recognitionServiceLanguage", "auto");
+         Log.d(TAG,"default langCode " + langCode);
+@@ -71,6 +60,21 @@ public class WhisperRecognitionService extends RecognitionService {
+ 
+         checkRecordPermission(callback);
+ 
++        if (audioExtra != null) {
++            // Caller (e.g. Duolingo) already holds the mic and streams 16 kHz mono PCM-16 to us
++            recognitionCancelled = false;
++            speechStarted = true;
++            readAudioSource(audioExtra);
++            try {
++                callback.readyForSpeech(new Bundle());
++                callback.beginningOfSpeech();
++            } catch (RemoteException e) {
++                throw new RuntimeException(e);
++            }
++            initModel(callback, langCode);
++            return;
++        }
++
+         initModel(callback, langCode);
+ 
+         mRecorder = new Recorder(this);
+@@ -127,6 +131,7 @@ public class WhisperRecognitionService extends RecognitionService {
+     protected void onCancel(Callback callback) {
+         recognitionCancelled = true;
+         Log.d(TAG,"cancel");
++        closeAudioSource();
+         stopRecording();
+         deinitModel();
+     }
+@@ -134,9 +139,74 @@ public class WhisperRecognitionService extends RecognitionService {
+     @Override
+     protected void onStopListening(Callback callback) {
+         Log.d(TAG,"StopListening");
++        if (closeAudioSource()) return;   // reader thread transcribes once the stream closes
+         stopRecording();
+     }
+ 
++    private boolean closeAudioSource() {
++        java.io.InputStream as = mAudioSourceStream;
++        if (as == null) return false;
++        Log.d(TAG, "AUDIO_SOURCE: closing stream");
++        try {
++            as.close();
++        } catch (java.io.IOException e) {
++            Log.d(TAG, "AUDIO_SOURCE close error: " + e);
++        }
++        return true;
++    }
++
++    private void readAudioSource(ParcelFileDescriptor pfd) {
++        new Thread(() -> {
++            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
++            final int maxBytes = 16000 * 2 * 30;     // Whisper's 30 s window
++            java.io.InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(pfd);
++            mAudioSourceStream = in;
++            try {
++                byte[] buf = new byte[4096];
++                int n;
++                int analyzed = 0;
++                int silentFrames = 0;
++                boolean speechSeen = false;
++                final int FRAME_BYTES = 3200;        // 100 ms of 16 kHz PCM-16
++                final int RMS_THRESHOLD = 40;
++                final int SILENCE_FRAMES_TO_STOP = 4; // ~400 ms of silence after speech
++                while (out.size() < maxBytes && (n = in.read(buf)) > 0) {
++                    out.write(buf, 0, n);
++                    byte[] cur = out.toByteArray();
++                    boolean stop = false;
++                    while (analyzed + FRAME_BYTES <= cur.length) {
++                        double sum = 0;
++                        for (int i = 0; i < FRAME_BYTES / 2; i++) {
++                            int lo = cur[analyzed + i * 2] & 0xff;
++                            int hi = cur[analyzed + i * 2 + 1];
++                            short v = (short) ((hi << 8) | lo);
++                            sum += (double) v * v;
++                        }
++                        int r = (int) Math.sqrt(sum / (FRAME_BYTES / 2));
++                        analyzed += FRAME_BYTES;
++                        if (r >= RMS_THRESHOLD) {
++                            speechSeen = true;
++                            silentFrames = 0;
++                        } else if (speechSeen && ++silentFrames >= SILENCE_FRAMES_TO_STOP) {
++                            Log.d(TAG, "AUDIO_SOURCE: endpoint detected, starting transcription early");
++                            stop = true;
++                            break;
++                        }
++                    }
++                    if (stop) break;
++                }
++            } catch (java.io.IOException e) {
++                Log.d(TAG, "AUDIO_SOURCE stream ended: " + e);
++            } finally {
++                mAudioSourceStream = null;
++                try { in.close(); } catch (java.io.IOException ignored) { }
++            }
++            Log.d(TAG, "AUDIO_SOURCE bytes read: " + out.size());
++            RecordBuffer.setOutputBuffer(out.toByteArray());
++            new Handler(Looper.getMainLooper()).post(this::startTranscription);
++        }).start();
++    }
++
+     // Model initialization
+     private void initModel(Callback callback, String langCode) {
+ 
